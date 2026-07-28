@@ -90,20 +90,18 @@ Example findings:
 Click on any finding to see details, then try the investigation tools:
 
 ### Option 1: Investigate Process
-- Traces system calls in real-time
-- Requires sudo password
-- Shows exactly what the process is doing
+- Samples process memory and thread state in real time
+- Uses Darwin libproc directly
+- Does not invoke a command or request a sudo password
 
 ### Option 2: Watch Traffic
-Choose your filter style:
-- **Visual Builder**: Select protocol, port, host from dropdowns
-- **BPF/tcpdump**: Write custom filters like `tcp port 443 and host 1.2.3.4`
-
-Click "Start Capture" to see live network traffic
+- Watches TCP connection state changes for the selected process
+- Shows local/remote endpoints and kernel TCP state
+- Reads libproc metadata; it does not capture packet payloads
 
 ### Option 3: View Process Info
-- Detailed process information
-- Open files and connections
+- Detailed native process information
+- Open files and connections from libproc
 - Resource usage
 
 ### Option 4: Kill Process
@@ -164,12 +162,9 @@ Response:
 
 ## Common Issues
 
-### "Permission denied" errors
-Some features require `sudo`:
-- Process tracing (dtruss)
-- Packet capture (tcpdump)
-
-macOS will prompt you for your password.
+### Some process details are unavailable
+macOS can withhold metadata for protected processes. BandiX does not fall back to command
+output, so inaccessible fields remain unavailable. No scanner feature requires `sudo`.
 
 ### "API connection failed"
 Make sure:

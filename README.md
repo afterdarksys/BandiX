@@ -7,6 +7,7 @@ BandiX is a powerful macOS security auditing tool that helps you discover hidden
 ## Features
 
 ### 🔍 System Scanning
+- **Trusted Native Data Path**: Reads kernel-maintained process and socket state through Darwin/libproc—no `ps`, `lsof`, or parsed command output
 - **Open Ports**: Detect all listening ports and identify unusual bindings
 - **TCP Connections**: Monitor active network connections
 - **WebSockets**: Identify WebSocket connections
@@ -28,12 +29,10 @@ BandiX is a powerful macOS security auditing tool that helps you discover hidden
 ### 🔬 Investigation Tools
 Interactive investigation features for each finding:
 
-1. **Investigate Process** - Trace system calls using dtrace
-2. **Watch Traffic** - Monitor network activity with dual-mode filtering:
-   - Visual filter builder (user-friendly)
-   - BPF/tcpdump syntax (power users)
-3. **View Process Info** - Detailed process information
-4. **Kill Process** - Safely terminate suspicious processes
+1. **Monitor Process** - Sample live process memory and thread telemetry through libproc
+2. **Watch Connections** - Monitor native TCP socket state changes without packet-capture subprocesses
+3. **View Process Info** - Read metadata, open files, and sockets through libproc
+4. **Kill Process** - Terminate through the Darwin `kill(2)` syscall
 
 ## Architecture
 
@@ -43,6 +42,7 @@ BandiX/
 ├── ContentView.swift             # Main UI
 ├── Models/
 │   ├── Finding.swift            # Data model for security findings
+│   ├── NativeSystemProbe.swift  # Darwin/libproc process and socket adapter
 │   └── SystemScanner.swift      # Core scanning engine
 ├── Views/
 │   ├── FindingDetailView.swift  # Detailed finding view
@@ -124,13 +124,22 @@ python server.py
 
 ## Permissions Required
 
-BandiX requires certain permissions to function:
+BandiX uses the permissions of the signed app process:
 
-- **Network monitoring**: For packet capture (requires root via sudo)
-- **Process inspection**: For listing processes and connections
+- **Process/socket inspection**: libproc exposes metadata allowed by macOS
 - **File system access**: For reading LaunchDaemons/LaunchAgents
 
-Some features like `dtruss` and `tcpdump` require `sudo` privileges.
+No scanner or investigation feature invokes `sudo` or a command-line utility. macOS may
+withhold details for protected processes; BandiX reports only state the OS returns rather
+than filling gaps with a second, less trustworthy data source.
+
+### Trust boundary
+
+Removing subprocesses eliminates executable replacement, command-output spoofing, locale
+differences, and fragile text parsing from the evidence path. It does not make a compromised
+host trustworthy: kernel compromise or code injected into the BandiX process can still
+falsify observations. Production builds should also use code signing, Hardened Runtime,
+library validation, and normal macOS distribution controls.
 
 ## Production Deployment
 
@@ -174,9 +183,9 @@ For production threat intelligence:
 - Investigation action buttons
 
 ### Investigation Tools
-- Real-time process tracing
-- Network traffic monitoring
-- Dual-mode filtering (visual + BPF)
+- Real-time native process telemetry
+- Native TCP connection-state monitoring
+- Direct process and open-file inspection
 - Process termination controls
 
 ## Future Enhancements

@@ -27,7 +27,7 @@ struct ThreatAnalysisResponse: Codable {
     let similarThreats: [String]
     let indicators: [ThreatIndicator]
     let recommendation: String
-    let cached: Bool
+    var cached: Bool
 
     enum ThreatConfidence: String, Codable {
         case low, medium, high, critical
@@ -263,30 +263,11 @@ class ThreatIntelClient: ObservableObject {
     }
 
     private func hashProcessBinary(processName: String, pid: pid_t?) async -> String? {
-        // Try to get binary path from process
-        guard let pid = pid else { return nil }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-p", "\(pid)", "-o", "comm="]
-
-        let pipe = Pipe()
-        task.standardOutput = pipe
-
-        do {
-            try task.run()
-            task.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !path.isEmpty else {
-                return nil
-            }
-
-            return SignatureGenerator.shared.hashBinary(path: path)
-        } catch {
+        guard let pid,
+              let path = NativeSystemProbe.executablePath(pid: pid) else {
             return nil
         }
+        return SignatureGenerator.shared.hashBinary(path: path)
     }
 
     private func generateCacheKey(hash: String?, pattern: String, behaviors: [String]) -> String {

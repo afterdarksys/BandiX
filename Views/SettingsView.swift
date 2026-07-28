@@ -96,15 +96,15 @@ struct SettingsView: View {
 
             Section {
                 VStack(alignment: .leading, spacing: 12) {
-                    InfoRow(title: "Privacy", icon: "lock.shield", description: "Process hashes and behavioral patterns are sent to the API. No personal data is transmitted.")
+                    SettingsInfoRow(title: "Privacy", icon: "lock.shield", description: "Process hashes and behavioral patterns are sent to the API. No personal data is transmitted.")
 
                     Divider()
 
-                    InfoRow(title: "Caching", icon: "arrow.clockwise", description: "Threat analysis results are cached locally for 24 hours to improve performance and reduce API calls.")
+                    SettingsInfoRow(title: "Caching", icon: "arrow.clockwise", description: "Threat analysis results are cached locally for 24 hours to improve performance and reduce API calls.")
 
                     Divider()
 
-                    InfoRow(title: "Offline Mode", icon: "wifi.slash", description: "If the API is unavailable, BandiX will use local heuristics and cached results.")
+                    SettingsInfoRow(title: "Offline Mode", icon: "wifi.slash", description: "If the API is unavailable, BandiX will use local heuristics and cached results.")
                 }
             } header: {
                 Label("Information", systemImage: "info.circle")
@@ -169,7 +169,7 @@ struct SettingsView: View {
     }
 }
 
-struct InfoRow: View {
+struct SettingsInfoRow: View {
     let title: String
     let icon: String
     let description: String

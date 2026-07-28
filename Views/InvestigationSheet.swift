@@ -1,18 +1,15 @@
 import SwiftUI
+import Darwin
 
 struct InvestigationSheet: View {
     let finding: Finding
     let action: InvestigationAction
-    @Environment(\.dismiss) var dismiss
-    @State private var output: String = ""
+    @Environment(\.dismiss) private var dismiss
+    @State private var output = ""
     @State private var isRunning = false
-    @State private var showFilterBuilder = false
-    @State private var filterMode: FilterMode = .visual
-    @State private var bpfFilter = ""
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
             HStack {
                 Image(systemName: iconForAction)
                     .font(.title2)
@@ -30,18 +27,11 @@ struct InvestigationSheet: View {
 
             Divider()
 
-            // Content based on action
             switch action {
             case .trace:
                 ProcessTraceView(finding: finding, output: $output, isRunning: $isRunning)
             case .traffic:
-                TrafficMonitorView(
-                    finding: finding,
-                    output: $output,
-                    isRunning: $isRunning,
-                    filterMode: $filterMode,
-                    bpfFilter: $bpfFilter
-                )
+                TrafficMonitorView(finding: finding, output: $output, isRunning: $isRunning)
             case .info:
                 ProcessInfoView(finding: finding)
             case .kill:
@@ -61,137 +51,177 @@ struct InvestigationSheet: View {
     }
 }
 
-// MARK: - Process Trace View
+// MARK: - Native process telemetry
+
 struct ProcessTraceView: View {
     let finding: Finding
     @Binding var output: String
     @Binding var isRunning: Bool
-    @State private var process: Process?
+    @State private var monitorTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Controls
-            HStack {
-                Button(action: isRunning ? stopTrace : startTrace) {
-                    Label(isRunning ? "Stop Trace" : "Start Trace",
-                          systemImage: isRunning ? "stop.circle" : "play.circle")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(isRunning ? .red : .blue)
-
-                Spacer()
-
-                Button("Clear") {
-                    output = ""
-                }
-                .disabled(output.isEmpty)
-            }
-            .padding()
-
-            Divider()
-
-            // Output
-            ScrollView {
-                Text(output.isEmpty ? "Click 'Start Trace' to begin monitoring process \(finding.processID ?? 0)..." : output)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            }
-            .background(Color(.textBackgroundColor))
-        }
+        NativeMonitorLayout(
+            emptyMessage: "Start monitoring PID \(finding.processID ?? 0) using Darwin libproc.",
+            output: $output,
+            isRunning: isRunning,
+            start: startTrace,
+            stop: stopTrace
+        )
+        .onDisappear(perform: stopTrace)
     }
 
     private func startTrace() {
-        guard let pid = finding.processID else { return }
-
-        output = "Starting trace on PID \(pid)...\n\n"
-        isRunning = true
-
-        // Use dtruss on macOS (requires sudo)
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        task.arguments = ["dtruss", "-p", "\(pid)"]
-
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe // dtruss outputs to stderr
-
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                DispatchQueue.main.async {
-                    output += text
-                }
-            }
+        guard let pid = finding.processID else {
+            output = "No process is associated with this finding."
+            return
         }
 
-        do {
-            try task.run()
-            process = task
+        output = "Native process telemetry for PID \(pid)\nSource: Darwin libproc (no child processes)\n\n"
+        isRunning = true
+        monitorTask = Task {
+            var previous: NativeProcessSnapshot?
+            while !Task.isCancelled {
+                let sample = await Task.detached(priority: .userInitiated) {
+                    NativeSystemProbe.process(pid)
+                }.value
 
-            Task {
-                task.waitUntilExit()
-                DispatchQueue.main.async {
-                    isRunning = false
-                    output += "\n\nTrace stopped."
+                guard let sample else {
+                    output += "\(Self.timestamp())  Process exited or is no longer accessible.\n"
+                    break
                 }
+
+                let memory = ByteCountFormatter.string(
+                    fromByteCount: Int64(sample.residentBytes),
+                    countStyle: .memory
+                )
+                var line = "\(Self.timestamp())  resident=\(memory) threads=\(sample.threadCount)"
+                if let previous {
+                    let delta = Int64(sample.residentBytes) - Int64(previous.residentBytes)
+                    line += " memory-delta=\(ByteCountFormatter.string(fromByteCount: delta, countStyle: .memory))"
+                }
+                output += line + "\n"
+                previous = sample
+
+                try? await Task.sleep(for: .seconds(1))
             }
-        } catch {
-            output += "Error: \(error.localizedDescription)\n"
-            output += "Note: Process tracing requires root privileges.\n"
             isRunning = false
         }
     }
 
     private func stopTrace() {
-        process?.terminate()
-        process = nil
+        monitorTask?.cancel()
+        monitorTask = nil
         isRunning = false
+    }
+
+    private static func timestamp() -> String {
+        Date.now.formatted(date: .omitted, time: .standard)
     }
 }
 
-// MARK: - Traffic Monitor View
+// MARK: - Native connection monitor
+
 struct TrafficMonitorView: View {
     let finding: Finding
     @Binding var output: String
     @Binding var isRunning: Bool
-    @Binding var filterMode: FilterMode
-    @Binding var bpfFilter: String
-    @State private var process: Process?
-    @State private var visualFilter = VisualFilter()
+    @State private var monitorTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
-            // Filter Mode Picker
-            Picker("Filter Mode", selection: $filterMode) {
-                Text("Visual Builder").tag(FilterMode.visual)
-                Text("BPF/tcpdump").tag(FilterMode.raw)
-            }
-            .pickerStyle(.segmented)
-            .padding()
-            .background(Color(.controlBackgroundColor))
-
-            Divider()
-
-            // Filter Configuration
-            Group {
-                if filterMode == .visual {
-                    VisualFilterBuilder(filter: $visualFilter)
-                } else {
-                    RawFilterEditor(bpfFilter: $bpfFilter, finding: finding)
-                }
-            }
-            .padding()
-            .background(Color(.controlBackgroundColor))
-
-            Divider()
-
-            // Controls
             HStack {
-                Button(action: isRunning ? stopCapture : startCapture) {
-                    Label(isRunning ? "Stop Capture" : "Start Capture",
-                          systemImage: isRunning ? "stop.circle" : "play.circle")
+                Image(systemName: "checkmark.shield")
+                    .foregroundColor(.green)
+                Text("Reads socket ownership and TCP state directly from Darwin libproc.")
+                    .font(.callout)
+                Spacer()
+            }
+            .padding()
+            .background(Color(.controlBackgroundColor))
+
+            Divider()
+
+            NativeMonitorLayout(
+                emptyMessage: "Start monitoring native TCP state changes.",
+                output: $output,
+                isRunning: isRunning,
+                start: startCapture,
+                stop: stopCapture
+            )
+        }
+        .onDisappear(perform: stopCapture)
+    }
+
+    private func startCapture() {
+        let targetPID = finding.processID
+        output = "Native TCP monitor"
+        if let targetPID {
+            output += " for PID \(targetPID)"
+        }
+        output += "\nSource: Darwin libproc (connection metadata, not packet contents)\n\n"
+        isRunning = true
+
+        monitorTask = Task {
+            var previous = Set<NativeTCPSocket>()
+            while !Task.isCancelled {
+                let sockets = await Task.detached(priority: .userInitiated) {
+                    if let targetPID {
+                        return NativeSystemProbe.tcpSockets(pid: targetPID)
+                    }
+                    return NativeSystemProbe.tcpSockets()
+                }.value
+                let current = Set(sockets)
+
+                for socket in current.subtracting(previous).sorted(by: Self.socketOrder) {
+                    output += "\(Self.timestamp())  OPEN  \(Self.describe(socket))\n"
+                }
+                for socket in previous.subtracting(current).sorted(by: Self.socketOrder) {
+                    output += "\(Self.timestamp())  CLOSE \(Self.describe(socket))\n"
+                }
+                previous = current
+
+                try? await Task.sleep(for: .seconds(1))
+            }
+            isRunning = false
+        }
+    }
+
+    private func stopCapture() {
+        monitorTask?.cancel()
+        monitorTask = nil
+        isRunning = false
+    }
+
+    private static func describe(_ socket: NativeTCPSocket) -> String {
+        "\(socket.state.displayName) \(socket.processName)[\(socket.pid)] \(socket.localEndpoint) → \(socket.remoteEndpoint)"
+    }
+
+    private static func socketOrder(_ lhs: NativeTCPSocket, _ rhs: NativeTCPSocket) -> Bool {
+        if lhs.pid != rhs.pid { return lhs.pid < rhs.pid }
+        if lhs.localPort != rhs.localPort { return lhs.localPort < rhs.localPort }
+        return lhs.remoteEndpoint < rhs.remoteEndpoint
+    }
+
+    private static func timestamp() -> String {
+        Date.now.formatted(date: .omitted, time: .standard)
+    }
+}
+
+private struct NativeMonitorLayout: View {
+    let emptyMessage: String
+    @Binding var output: String
+    let isRunning: Bool
+    let start: () -> Void
+    let stop: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: isRunning ? stop : start) {
+                    Label(
+                        isRunning ? "Stop Monitor" : "Start Monitor",
+                        systemImage: isRunning ? "stop.circle" : "play.circle"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(isRunning ? .red : .blue)
@@ -207,9 +237,8 @@ struct TrafficMonitorView: View {
 
             Divider()
 
-            // Output
             ScrollView {
-                Text(output.isEmpty ? "Configure your filter and click 'Start Capture'..." : output)
+                Text(output.isEmpty ? emptyMessage : output)
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -218,195 +247,40 @@ struct TrafficMonitorView: View {
             .background(Color(.textBackgroundColor))
         }
     }
-
-    private func startCapture() {
-        output = "Starting packet capture...\n\n"
-        isRunning = true
-
-        let filter = filterMode == .visual ? visualFilter.toBPF(finding: finding) : bpfFilter
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/sbin/tcpdump")
-        var args = ["-i", "any", "-n", "-l"]
-        if !filter.isEmpty {
-            args.append(contentsOf: ["-s", "0", filter])
-        }
-        task.arguments = args
-
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                DispatchQueue.main.async {
-                    output += text
-                }
-            }
-        }
-
-        do {
-            try task.run()
-            process = task
-
-            Task {
-                task.waitUntilExit()
-                DispatchQueue.main.async {
-                    isRunning = false
-                    output += "\n\nCapture stopped."
-                }
-            }
-        } catch {
-            output += "Error: \(error.localizedDescription)\n"
-            output += "Note: Packet capture may require root privileges.\n"
-            isRunning = false
-        }
-    }
-
-    private func stopCapture() {
-        process?.terminate()
-        process = nil
-        isRunning = false
-    }
 }
 
-enum FilterMode {
-    case visual
-    case raw
-}
+// MARK: - Native process information
 
-struct VisualFilter {
-    var protocol: String = "any"
-    var port: String = ""
-    var host: String = ""
-    var direction: String = "any"
-
-    func toBPF(finding: Finding) -> String {
-        var parts: [String] = []
-
-        if `protocol` != "any" {
-            parts.append(`protocol`)
-        }
-
-        if !port.isEmpty {
-            parts.append("port \(port)")
-        } else if let findingPort = finding.port {
-            parts.append("port \(findingPort)")
-        }
-
-        if !host.isEmpty {
-            parts.append("host \(host)")
-        }
-
-        return parts.joined(separator: " and ")
-    }
-}
-
-struct VisualFilterBuilder: View {
-    @Binding var filter: VisualFilter
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Visual Filter Builder")
-                .font(.headline)
-
-            HStack {
-                Text("Protocol:")
-                    .frame(width: 80, alignment: .trailing)
-                Picker("", selection: $filter.protocol) {
-                    Text("Any").tag("any")
-                    Text("TCP").tag("tcp")
-                    Text("UDP").tag("udp")
-                    Text("ICMP").tag("icmp")
-                }
-                .frame(width: 150)
-
-                Spacer()
-            }
-
-            HStack {
-                Text("Port:")
-                    .frame(width: 80, alignment: .trailing)
-                TextField("e.g., 443", text: $filter.port)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 150)
-
-                Spacer()
-            }
-
-            HStack {
-                Text("Host:")
-                    .frame(width: 80, alignment: .trailing)
-                TextField("e.g., 192.168.1.1", text: $filter.host)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 200)
-
-                Spacer()
-            }
-        }
-    }
-}
-
-struct RawFilterEditor: View {
-    @Binding var bpfFilter: String
-    let finding: Finding
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("BPF Filter Expression")
-                .font(.headline)
-
-            TextEditor(text: $bpfFilter)
-                .font(.system(.body, design: .monospaced))
-                .frame(height: 80)
-                .border(Color.secondary.opacity(0.2))
-
-            Text("Examples:")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            VStack(alignment: .leading, spacing: 4) {
-                if let port = finding.port {
-                    FilterExample(text: "port \(port)")
-                }
-                FilterExample(text: "tcp and port 443")
-                FilterExample(text: "host 192.168.1.1")
-                FilterExample(text: "dst port 80 or dst port 443")
-            }
-            .font(.caption)
-            .foregroundColor(.secondary)
-        }
-    }
-}
-
-struct FilterExample: View {
-    let text: String
-
-    var body: some View {
-        Text("• \(text)")
-            .font(.system(.caption, design: .monospaced))
-    }
-}
-
-// MARK: - Process Info View
 struct ProcessInfoView: View {
     let finding: Finding
-    @State private var processInfo: [String: String] = [:]
+    @State private var processInfo: [(String, String)] = []
+    @State private var errorMessage: String?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if processInfo.isEmpty {
-                    ProgressView("Loading process information...")
+                if let errorMessage {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.largeTitle)
+                            .foregroundColor(.orange)
+                        Text("Process Information Unavailable")
+                            .font(.headline)
+                        Text(errorMessage)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                } else if processInfo.isEmpty {
+                    ProgressView("Loading native process information...")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ForEach(Array(processInfo.sorted(by: { $0.key < $1.key })), id: \.key) { key, value in
+                    ForEach(Array(processInfo.enumerated()), id: \.offset) { _, item in
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(key)
+                            Text(item.0)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            Text(value)
+                            Text(item.1)
                                 .font(.system(.body, design: .monospaced))
                                 .textSelection(.enabled)
                         }
@@ -419,55 +293,69 @@ struct ProcessInfoView: View {
             }
             .padding()
         }
-        .onAppear(perform: loadProcessInfo)
+        .task {
+            await loadProcessInfo()
+        }
     }
 
-    private func loadProcessInfo() {
-        guard let pid = finding.processID else { return }
-
-        Task {
-            var info: [String: String] = [:]
-
-            // Get detailed ps info
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/bin/ps")
-            task.arguments = ["-p", "\(pid)", "-o", "pid,ppid,user,%cpu,%mem,vsz,rss,tt,stat,started,time,command"]
-
-            let pipe = Pipe()
-            task.standardOutput = pipe
-
-            try? task.run()
-            task.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                info["Process List"] = output
-            }
-
-            // Get open files
-            let lsofTask = Process()
-            lsofTask.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-            lsofTask.arguments = ["-p", "\(pid)"]
-
-            let lsofPipe = Pipe()
-            lsofTask.standardOutput = lsofPipe
-
-            try? lsofTask.run()
-            lsofTask.waitUntilExit()
-
-            let lsofData = lsofPipe.fileHandleForReading.readDataToEndOfFile()
-            if let lsofOutput = String(data: lsofData, encoding: .utf8) {
-                info["Open Files & Connections"] = lsofOutput
-            }
-
-            DispatchQueue.main.async {
-                processInfo = info
-            }
+    private func loadProcessInfo() async {
+        guard let pid = finding.processID else {
+            errorMessage = "No process is associated with this finding."
+            return
         }
+
+        let result = await Task.detached(priority: .userInitiated) {
+            (
+                NativeSystemProbe.process(pid),
+                NativeSystemProbe.openFilePaths(pid: pid),
+                NativeSystemProbe.tcpSockets(pid: pid)
+            )
+        }.value
+
+        guard let process = result.0 else {
+            errorMessage = "The process exited or macOS denied access."
+            return
+        }
+
+        let files = result.1.isEmpty ? "None visible" : result.1.joined(separator: "\n")
+        let sockets = result.2.isEmpty
+            ? "None visible"
+            : result.2.map {
+                "\($0.state.displayName) \($0.localEndpoint) → \($0.remoteEndpoint)"
+            }.joined(separator: "\n")
+
+        processInfo = [
+            ("Data Source", "Darwin libproc (no CLI tools)"),
+            ("Process", process.name),
+            ("PID / Parent PID", "\(process.pid) / \(process.parentPID)"),
+            ("User ID", "\(process.userID)"),
+            ("Executable", process.executablePath ?? "Unavailable"),
+            ("Started", process.startedAt.formatted()),
+            ("Running Time", Self.duration(process.runningTime)),
+            ("Resident Memory", ByteCountFormatter.string(
+                fromByteCount: Int64(process.residentBytes),
+                countStyle: .memory
+            )),
+            ("Virtual Memory", ByteCountFormatter.string(
+                fromByteCount: Int64(process.virtualBytes),
+                countStyle: .memory
+            )),
+            ("Threads", "\(process.threadCount)"),
+            ("TCP Sockets", sockets),
+            ("Open Files (first \(result.1.count))", files)
+        ]
+    }
+
+    private static func duration(_ interval: TimeInterval) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        return formatter.string(from: interval) ?? "0s"
     }
 }
 
-// MARK: - Kill Process View
+// MARK: - Direct process termination
+
 struct KillProcessView: View {
     let finding: Finding
     let onKilled: () -> Void
@@ -485,8 +373,9 @@ struct KillProcessView: View {
                 .fontWeight(.bold)
 
             VStack(alignment: .leading, spacing: 8) {
-                InfoRow(label: "Process", value: finding.processName ?? "Unknown")
-                InfoRow(label: "PID", value: "\(finding.processID ?? 0)")
+                InvestigationInfoRow(label: "Process", value: finding.processName ?? "Unknown")
+                InvestigationInfoRow(label: "PID", value: "\(finding.processID ?? 0)")
+                InvestigationInfoRow(label: "Method", value: "Darwin kill(2)")
             }
             .padding()
             .background(Color(.controlBackgroundColor))
@@ -514,39 +403,31 @@ struct KillProcessView: View {
         }
         .padding()
         .alert("Are you sure?", isPresented: $showConfirmation) {
-            Button("Cancel", role: .cancel) { }
+            Button("Cancel", role: .cancel) {}
             Button("Terminate", role: .destructive, action: killProcess)
         } message: {
-            Text("This will forcefully terminate the process. This action cannot be undone.")
+            Text("This sends SIGKILL directly through Darwin. This action cannot be undone.")
         }
     }
 
     private func killProcess() {
-        guard let pid = finding.processID else { return }
+        guard let pid = finding.processID else {
+            killResult = "No process ID is available."
+            return
+        }
 
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/kill")
-        task.arguments = ["-9", "\(pid)"]
-
-        do {
-            try task.run()
-            task.waitUntilExit()
-
-            if task.terminationStatus == 0 {
-                killResult = "Process terminated successfully"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    onKilled()
-                }
-            } else {
-                killResult = "Failed to terminate process (exit code: \(task.terminationStatus))"
+        if Darwin.kill(pid, SIGKILL) == 0 {
+            killResult = "Process terminated successfully"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                onKilled()
             }
-        } catch {
-            killResult = "Error: \(error.localizedDescription)"
+        } else {
+            killResult = "Failed to terminate process: \(String(cString: strerror(errno)))"
         }
     }
 }
 
-struct InfoRow: View {
+private struct InvestigationInfoRow: View {
     let label: String
     let value: String
 

@@ -26,9 +26,10 @@ No test target exists. `QUICKSTART.md` has additional getting-started notes.
 Flat SwiftUI app — all sources are enumerated explicitly in `Package.swift` (add new files there too):
 
 - `BandiX.swift` (entry point) → `ContentView.swift` (main scanner UI listing findings with severity badges).
-- `Models/SystemScanner.swift` — the core scanning engine; shells out to macOS tools (lsof-style port/connection enumeration, LaunchDaemon/LaunchAgent discovery, process inspection). Produces `Models/Finding.swift` values.
-- `Views/FindingDetailView.swift` — per-finding detail with threat scores; `Views/InvestigationSheet.swift` — interactive investigation tools (dtrace process tracing, traffic watching with visual or BPF/tcpdump filters, process info, kill); `Views/SettingsView.swift`.
+- `Models/NativeSystemProbe.swift` — the native evidence boundary; reads process, file-descriptor, and TCP socket state directly through Darwin/libproc.
+- `Models/SystemScanner.swift` — the core scanner; consumes native snapshots and discovers LaunchDaemon/LaunchAgent files without spawning CLI tools. Produces `Models/Finding.swift` values.
+- `Views/FindingDetailView.swift` — per-finding detail with threat scores; `Views/InvestigationSheet.swift` — native process telemetry, TCP state monitoring, process info, and direct syscall termination; `Views/SettingsView.swift`.
 - `ThreatIntel/ThreatIntelligence.swift` — `ThreatIntelClient` sends hashed process/network signatures to a configurable API and receives threat score (0–1), classification, confidence, indicators, and recommendations. Supports offline caching; no PII is sent.
 - `mock-api/server.py` — Flask-style mock of that API for development.
 
-Some features (dtruss, tcpdump packet capture) require sudo. This is an auditing tool for systems you are authorized to scan.
+No scanner or investigation feature spawns a command-line tool or invokes sudo. This is an auditing tool for systems you are authorized to scan.

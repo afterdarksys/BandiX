@@ -19,19 +19,29 @@ let package = Package(
             dependencies: [],
             path: ".",
             exclude: [
+                "CLAUDE.md",
+                "QUICKSTART.md",
                 "README.md",
-                "Package.swift"
+                "Package.swift",
+                "Tests",
+                "mock-api"
             ],
             sources: [
                 "BandiX.swift",
                 "ContentView.swift",
                 "Models/Finding.swift",
+                "Models/NativeSystemProbe.swift",
                 "Models/SystemScanner.swift",
                 "Views/FindingDetailView.swift",
                 "Views/InvestigationSheet.swift",
                 "Views/SettingsView.swift",
                 "ThreatIntel/ThreatIntelligence.swift"
             ]
+        ),
+        .testTarget(
+            name: "BandiXTests",
+            dependencies: ["BandiX"],
+            path: "Tests"
         )
     ]
 )
